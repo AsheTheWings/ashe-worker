@@ -63,6 +63,12 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://collector.example:4318
 Path defaults use `%APPDATA%` and `%LOCALAPPDATA%`, which resolve to the
 user's roaming and local application data folders.
 
+The optional desktop agent client is controlled by `ASHE_WORKER_AGENT_ENABLED`
+(default `false`) and `ASHE_WORKER_CUA_DRIVER_CMD` (default `cua-driver`).
+When enabled, the worker connects to `<ASHE_WORKER_SERVER_URL>/v1/agent/ws`
+with `ASHE_WORKER_SERVER_TOKEN` as a bearer token and exposes `cua-driver mcp`
+tools to the server.
+
 ## Reloading
 
 The tray menu's "Reload config" reads every layer again. Invalid inputs keep

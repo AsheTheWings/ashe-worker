@@ -61,6 +61,8 @@ pub struct AppConfig {
     pub server_token: String,
     pub upload_scan_minutes: u64,
     pub local_retention_days: u64,
+    pub agent_enabled: bool,
+    pub cua_driver_cmd: String,
     pub telemetry: TelemetryConfig,
 }
 
@@ -124,6 +126,8 @@ impl AppConfig {
             server_token: environment.text("ASHE_WORKER_SERVER_TOKEN").to_string(),
             upload_scan_minutes: integer("ASHE_WORKER_UPLOAD_SCAN_MINUTES") as u64,
             local_retention_days: integer("ASHE_WORKER_LOCAL_RETENTION_DAYS") as u64,
+            agent_enabled: environment.bool("ASHE_WORKER_AGENT_ENABLED"),
+            cua_driver_cmd: environment.text("ASHE_WORKER_CUA_DRIVER_CMD").to_string(),
             telemetry: TelemetryConfig {
                 deployment_environment: environment
                     .text("ASHE_WORKER_DEPLOYMENT_ENVIRONMENT")
@@ -174,6 +178,8 @@ impl AppConfig {
             server_token: "synthetic-server-token".to_string(),
             upload_scan_minutes: 5,
             local_retention_days: 7,
+            agent_enabled: false,
+            cua_driver_cmd: "cua-driver".to_string(),
             telemetry: TelemetryConfig {
                 deployment_environment: "development".to_string(),
                 traces: Exporter::None,
@@ -188,11 +194,12 @@ impl AppConfig {
     /// Configuration facts safe to show the user: no credential values.
     pub fn summary(&self) -> String {
         format!(
-            "Models: grammar={} question={} journal={}\r\nActivity tracking: {}\r\nData: {}\r\nServer: {}\r\nEnvironment: {}",
+            "Models: grammar={} question={} journal={}\r\nActivity tracking: {}\r\nAgent client: {}\r\nData: {}\r\nServer: {}\r\nEnvironment: {}",
             self.grammar_model,
             self.question_model,
             self.journal_model,
             if self.activity_enabled { "on" } else { "off" },
+            if self.agent_enabled { "on" } else { "off" },
             self.activity_artifacts_dir.display(),
             self.server_url,
             self.telemetry.deployment_environment,

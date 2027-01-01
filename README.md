@@ -13,15 +13,19 @@ by CI on every pull request and on every push to `dev`.
 - Correct the selected text in place (`Win+Shift+G`).
 - Ask a question about the selected text and append the answer after it
   (`Win+Shift+Q`).
+- Toggle the desktop voice agent session (`Win+Shift+V`) when
+  `ASHE_WORKER_AGENT_ENABLED=true`, bridging server tool calls to
+  `cua-driver mcp` over stdio.
 - Describe activity and learning per block, keep a rolling summary and a
   chronological journal, and write a report for each finished day.
 - Skip configured applications and pause while Windows is locked.
 - Upload each finished day to a records server, then remove it locally after
   a retention window.
 
-While a text action runs, a small `processing` pill follows the cursor;
-`Esc` cancels it. Only `Esc` is captured, so typing keeps reaching the
-foreground application.
+While a text action or agent turn runs, a small status pill follows the
+cursor (`processing`, `listening`, `thinking`, `acting`, `speaking`,
+`aborted`, or `error`); `Esc` cancels it. Only `Esc` is captured, so typing
+keeps reaching the foreground application.
 
 ## Setup
 

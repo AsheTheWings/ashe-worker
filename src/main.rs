@@ -27,7 +27,9 @@ mod util;
 #[cfg(windows)]
 mod win32_service;
 
-pub use ashe_worker::{artifact_store, block_artifact, config, daily_report, logger, records};
+pub use ashe_worker::{
+    agent_client, artifact_store, block_artifact, config, cua_mcp, daily_report, logger, records,
+};
 use std::process::ExitCode;
 
 #[cfg(windows)]

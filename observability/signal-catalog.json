@@ -24,7 +24,7 @@
   },
   "attribute_values": {
     "ashe.worker.lifecycle.phase": ["start", "stop"],
-    "ashe.worker.operation": ["activity", "clipboard", "configuration", "input", "interface", "records", "runtime", "text_action"],
+    "ashe.worker.operation": ["activity", "agent", "clipboard", "configuration", "input", "interface", "records", "runtime", "text_action"],
     "ashe.worker.outcome": ["error", "rejected", "success"]
   },
   "error_classes": ["conflict", "dependency", "operational", "rejected", "unauthorized"]
