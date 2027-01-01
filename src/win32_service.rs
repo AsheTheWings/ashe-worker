@@ -4,6 +4,7 @@
 //! overlay, text injection, and an Escape-only keyboard hook that cancels a
 //! running text action without stealing other keys.
 
+use crate::config::HotkeyBinding;
 use crate::injector;
 use crate::logger;
 use crate::native_overlay::{NativeOverlay, OverlayFrame};
@@ -25,8 +26,8 @@ use windows::Win32::System::LibraryLoader::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, UnregisterHotKey,
-    VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN,
+    GetAsyncKeyState, HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_ESCAPE,
+    VK_LWIN, VK_MENU, VK_RWIN,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
@@ -67,10 +68,18 @@ pub enum Win32Event {
 }
 
 #[derive(Debug, Clone)]
+pub struct HotkeyBindings {
+    pub grammar: HotkeyBinding,
+    pub question: HotkeyBinding,
+    pub voice: HotkeyBinding,
+}
+
+#[derive(Debug, Clone)]
 pub enum Win32Command {
     SetEscapeCapture(bool),
     SetFollowCursor(bool),
     SetTooltip(String),
+    UpdateHotkeys(HotkeyBindings),
     SetActivityStatus {
         running: bool,
         status: String,
@@ -129,13 +138,14 @@ struct EscapeHookState {
 pub fn spawn(
     event_tx: Sender<Win32Event>,
     command_rx: Receiver<Win32Command>,
+    hotkeys: HotkeyBindings,
 ) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || run(event_tx, command_rx))
+    std::thread::spawn(move || run(event_tx, command_rx, hotkeys))
 }
 
-fn run(event_tx: Sender<Win32Event>, command_rx: Receiver<Win32Command>) {
+fn run(event_tx: Sender<Win32Event>, command_rx: Receiver<Win32Command>, hotkeys: HotkeyBindings) {
     logger::info("Win32 service thread starting");
-    let result = unsafe { run_message_loop(event_tx.clone(), command_rx) };
+    let result = unsafe { run_message_loop(event_tx.clone(), command_rx, hotkeys) };
     if let Err(err) = result {
         logger::info(format!("Win32 service failed: {err:#}"));
     }
@@ -146,6 +156,7 @@ fn run(event_tx: Sender<Win32Event>, command_rx: Receiver<Win32Command>) {
 unsafe fn run_message_loop(
     event_tx: Sender<Win32Event>,
     command_rx: Receiver<Win32Command>,
+    hotkeys: HotkeyBindings,
 ) -> anyhow::Result<()> {
     let instance = GetModuleHandleW(None)?;
     let class = wide("AsheWorkerServiceWindow");
@@ -193,7 +204,7 @@ unsafe fn run_message_loop(
         keyboard_hook: None,
     });
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
-    register_hotkeys(hwnd);
+    register_hotkeys(hwnd, &hotkeys);
     if SetTimer(Some(hwnd), TIMER_SERVICE, TIMER_INTERVAL_MS, None) == 0 {
         logger::info("Win32 service SetTimer failed");
     }
@@ -288,9 +299,7 @@ unsafe extern "system" fn window_proc(
             if let Some(state) = state {
                 remove_escape_hook(state);
             }
-            let _ = UnregisterHotKey(Some(hwnd), FIX_GRAMMAR_HOTKEY_ID);
-            let _ = UnregisterHotKey(Some(hwnd), ANSWER_QUESTION_HOTKEY_ID);
-            let _ = UnregisterHotKey(Some(hwnd), VOICE_AGENT_HOTKEY_ID);
+            unregister_hotkeys(hwnd);
             if !state_ptr.is_null() {
                 let _ = Box::from_raw(state_ptr);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -311,6 +320,10 @@ unsafe fn drain_commands(hwnd: HWND, state: &mut ServiceState) {
             Win32Command::SetEscapeCapture(active) => set_escape_capture(state, active),
             Win32Command::SetFollowCursor(follow) => state.follow_cursor = follow,
             Win32Command::SetTooltip(tooltip) => set_tray_tooltip(hwnd, &tooltip),
+            Win32Command::UpdateHotkeys(hotkeys) => {
+                unregister_hotkeys(hwnd);
+                register_hotkeys(hwnd, &hotkeys);
+            }
             Win32Command::SetActivityStatus { running, status } => {
                 state.activity_running = running;
                 state.activity_status = status;
@@ -518,19 +531,26 @@ fn escape_decision(hook: &mut EscapeHookState, is_down: bool, modified: bool) ->
     true
 }
 
-unsafe fn register_hotkeys(hwnd: HWND) {
-    for (id, key, label) in [
-        (FIX_GRAMMAR_HOTKEY_ID, 'G', "Win+Shift+G"),
-        (ANSWER_QUESTION_HOTKEY_ID, 'Q', "Win+Shift+Q"),
-        (VOICE_AGENT_HOTKEY_ID, 'V', "Win+Shift+V"),
+unsafe fn unregister_hotkeys(hwnd: HWND) {
+    let _ = UnregisterHotKey(Some(hwnd), FIX_GRAMMAR_HOTKEY_ID);
+    let _ = UnregisterHotKey(Some(hwnd), ANSWER_QUESTION_HOTKEY_ID);
+    let _ = UnregisterHotKey(Some(hwnd), VOICE_AGENT_HOTKEY_ID);
+}
+
+unsafe fn register_hotkeys(hwnd: HWND, hotkeys: &HotkeyBindings) {
+    for (id, binding) in [
+        (FIX_GRAMMAR_HOTKEY_ID, &hotkeys.grammar),
+        (ANSWER_QUESTION_HOTKEY_ID, &hotkeys.question),
+        (VOICE_AGENT_HOTKEY_ID, &hotkeys.voice),
     ] {
+        let label = binding.label();
         if let Err(err) = RegisterHotKey(
             Some(hwnd),
             id,
-            MOD_WIN | MOD_SHIFT | MOD_NOREPEAT,
-            key as u32,
+            HOT_KEY_MODIFIERS(binding.registration_modifiers()),
+            binding.vk_code,
         ) {
-            logger::info(format!("RegisterHotKey failed: {err:#}"));
+            logger::info(format!("RegisterHotKey failed for {label}: {err:#}"));
             message_box(
                 hwnd,
                 &format!("{label} could not be registered. Another app may already be using it."),

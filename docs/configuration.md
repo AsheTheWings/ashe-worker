@@ -69,6 +69,21 @@ When enabled, the worker connects to `<ASHE_WORKER_SERVER_URL>/v1/agent/ws`
 with `ASHE_WORKER_SERVER_TOKEN` as a bearer token and exposes `cua-driver mcp`
 tools to the server.
 
+## Hotkeys
+
+Global hotkeys are configured with `+`-separated modifiers and one key
+(case-insensitive):
+
+- `ASHE_WORKER_GRAMMAR_HOTKEY` (default `Win+Shift+G`): corrects selected text.
+- `ASHE_WORKER_QUESTION_HOTKEY` (default `Win+Shift+Q`): answers a question about selected text.
+- `ASHE_WORKER_VOICE_HOTKEY` (default `Win+Shift+H`): toggles the desktop voice agent session.
+
+Supported modifiers are `Win` (`Super`, `Meta`), `Ctrl` (`Control`), `Alt`, and
+`Shift`. Supported keys are `A`–`Z`, `0`–`9`, `F1`–`F24`, `Space`, `Tab`,
+`Enter`, `Backspace`, `Insert`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`,
+`Up`, `Down`, `Left`, and `Right`. Every binding requires at least one
+modifier and exactly one key, and the three bindings must be distinct.
+
 ## Reloading
 
 The tray menu's "Reload config" reads every layer again. Invalid inputs keep
