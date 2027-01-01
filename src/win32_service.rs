@@ -36,6 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const FIX_GRAMMAR_HOTKEY_ID: i32 = 1006;
 const ANSWER_QUESTION_HOTKEY_ID: i32 = 1007;
+const VOICE_AGENT_HOTKEY_ID: i32 = 1008;
 const TIMER_SERVICE: usize = 2001;
 const TIMER_INTERVAL_MS: u32 = 16;
 const CURSOR_OVERLAY_GAP: i32 = 8;
@@ -53,6 +54,7 @@ pub enum Win32Event {
     CancelRequested,
     FixGrammarRequested { target_hwnd: isize, x: i32, y: i32 },
     AnswerQuestionRequested { target_hwnd: isize, x: i32, y: i32 },
+    VoiceAgentRequested { x: i32, y: i32 },
     PositionChanged { x: i32, y: i32 },
     ReloadConfigRequested,
     ToggleActivityRequested,
@@ -224,6 +226,7 @@ unsafe extern "system" fn window_proc(
                     ANSWER_QUESTION_HOTKEY_ID => {
                         Some(Win32Event::AnswerQuestionRequested { target_hwnd, x, y })
                     }
+                    VOICE_AGENT_HOTKEY_ID => Some(Win32Event::VoiceAgentRequested { x, y }),
                     _ => None,
                 };
                 if let Some(event) = event {
@@ -287,6 +290,7 @@ unsafe extern "system" fn window_proc(
             }
             let _ = UnregisterHotKey(Some(hwnd), FIX_GRAMMAR_HOTKEY_ID);
             let _ = UnregisterHotKey(Some(hwnd), ANSWER_QUESTION_HOTKEY_ID);
+            let _ = UnregisterHotKey(Some(hwnd), VOICE_AGENT_HOTKEY_ID);
             if !state_ptr.is_null() {
                 let _ = Box::from_raw(state_ptr);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -518,6 +522,7 @@ unsafe fn register_hotkeys(hwnd: HWND) {
     for (id, key, label) in [
         (FIX_GRAMMAR_HOTKEY_ID, 'G', "Win+Shift+G"),
         (ANSWER_QUESTION_HOTKEY_ID, 'Q', "Win+Shift+Q"),
+        (VOICE_AGENT_HOTKEY_ID, 'V', "Win+Shift+V"),
     ] {
         if let Err(err) = RegisterHotKey(
             Some(hwnd),

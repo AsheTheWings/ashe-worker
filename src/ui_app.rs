@@ -1,4 +1,5 @@
 use crate::activity_pipeline::ActivityHandle;
+use crate::agent_client::{AgentCommand, AgentEvent, AgentHandle, PillState};
 use crate::config::AppConfig;
 use crate::injector;
 use crate::llm_client;
@@ -15,7 +16,8 @@ const REVISION: &str = env!("ASHE_WORKER_REVISION");
 const OVERLAY_TICK_MS: u64 = 16;
 const OVERLAY_SMOOTHING: f32 = 0.28;
 const OVERLAY_SNAP_DISTANCE: f32 = 1.0;
-const IDLE_TOOLTIP: &str = "Ashe Worker - Win+Shift+G grammar, Win+Shift+Q question";
+const IDLE_TOOLTIP: &str =
+    "Ashe Worker - Win+Shift+G grammar, Win+Shift+Q question, Win+Shift+V voice";
 type ActionResult = std::result::Result<String, String>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,6 +46,8 @@ pub struct UiApp {
     position: Option<Point>,
     target_position: Option<Point>,
     activity: ActivityHandle,
+    agent: AgentHandle,
+    agent_pill: PillState,
     _records: RecordsHandle,
     last_activity_status: String,
 }
@@ -62,6 +66,7 @@ impl UiApp {
         let (win32_tx, command_rx) = crossbeam_channel::unbounded();
         let win32_thread = win32_service::spawn(event_tx, command_rx);
         let activity = ActivityHandle::spawn(config.clone());
+        let agent = AgentHandle::spawn(config.clone());
         let records = RecordsHandle::spawn(config.clone());
         let app = Self {
             config,
@@ -74,6 +79,8 @@ impl UiApp {
             position: None,
             target_position: None,
             activity,
+            agent,
+            agent_pill: PillState::Idle,
             _records: records,
             last_activity_status: String::new(),
         };
@@ -112,6 +119,9 @@ impl UiApp {
         while let Ok(event) = self.win32_rx.try_recv() {
             tasks.push(self.handle_win32_event(event));
         }
+        for event in self.agent.drain_events() {
+            tasks.push(self.handle_agent_event(event));
+        }
         let activity = self.activity.status();
         let activity_key = format!(
             "{}:{}:{}",
@@ -133,7 +143,7 @@ impl UiApp {
 
     fn handle_win32_event(&mut self, event: Win32Event) -> Task<Message> {
         match event {
-            Win32Event::CancelRequested => self.cancel_text_action(),
+            Win32Event::CancelRequested => self.handle_cancel(),
             Win32Event::FixGrammarRequested { target_hwnd, x, y } => self.begin_text_action(
                 TextActionKind::FixGrammar,
                 target_hwnd,
@@ -144,6 +154,9 @@ impl UiApp {
                 target_hwnd,
                 Point::new(x as f32, y as f32),
             ),
+            Win32Event::VoiceAgentRequested { x, y } => {
+                self.trigger_voice_agent(Point::new(x as f32, y as f32))
+            }
             Win32Event::PositionChanged { x, y } => {
                 self.target_position = Some(Point::new(x as f32, y as f32));
                 Task::none()
@@ -281,6 +294,75 @@ impl UiApp {
         Task::none()
     }
 
+    fn handle_agent_event(&mut self, event: AgentEvent) -> Task<Message> {
+        match event {
+            AgentEvent::Connected => {
+                self.send_win32(Win32Command::SetTooltip(IDLE_TOOLTIP.to_string()));
+                Task::none()
+            }
+            AgentEvent::Disconnected => {
+                self.agent_pill = PillState::Idle;
+                if !matches!(self.state, State::Working(_)) {
+                    self.send_win32(Win32Command::SetEscapeCapture(false));
+                    self.send_win32(Win32Command::SetFollowCursor(false));
+                    self.send_win32(Win32Command::SetTooltip(IDLE_TOOLTIP.to_string()));
+                }
+                self.apply_window_state()
+            }
+            AgentEvent::PillChanged(pill) => {
+                self.agent_pill = pill;
+                let escape_needed = matches!(self.state, State::Working(_)) || pill.is_active();
+                self.send_win32(Win32Command::SetEscapeCapture(escape_needed));
+                self.send_win32(Win32Command::SetFollowCursor(escape_needed));
+                let tooltip = if pill.is_visible() {
+                    format!("Ashe Worker - {}", pill.label())
+                } else {
+                    IDLE_TOOLTIP.to_string()
+                };
+                self.send_win32(Win32Command::SetTooltip(tooltip));
+                self.apply_window_state()
+            }
+        }
+    }
+
+    fn trigger_voice_agent(&mut self, position: Point) -> Task<Message> {
+        if !self.config.agent_enabled {
+            logger::info("Agent client disabled; voice hotkey ignored");
+            self.send_win32(Win32Command::SetTooltip(
+                "Ashe Worker - Agent disabled".to_string(),
+            ));
+            return Task::none();
+        }
+        self.position = Some(position);
+        self.target_position = Some(position);
+        if self.agent_pill.is_active() {
+            self.agent.send_command(AgentCommand::VoiceStop);
+            return Task::none();
+        }
+        self.agent_pill = PillState::Listening;
+        self.send_win32(Win32Command::SetFollowCursor(true));
+        self.send_win32(Win32Command::SetEscapeCapture(true));
+        self.agent.send_command(AgentCommand::VoiceStart);
+        self.apply_window_state()
+    }
+
+    fn handle_cancel(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        if self.agent_pill.is_active() {
+            logger::info("Agent task cancelled");
+            self.agent.cancel();
+            self.agent_pill = PillState::Idle;
+            self.send_win32(Win32Command::SetTooltip(IDLE_TOOLTIP.to_string()));
+            if !matches!(self.state, State::Working(_)) {
+                self.send_win32(Win32Command::SetEscapeCapture(false));
+                self.send_win32(Win32Command::SetFollowCursor(false));
+            }
+            tasks.push(self.apply_window_state());
+        }
+        tasks.push(self.cancel_text_action());
+        Task::batch(tasks)
+    }
+
     fn cancel_text_action(&mut self) -> Task<Message> {
         if !matches!(self.state, State::Working(_)) {
             return Task::none();
@@ -299,10 +381,11 @@ impl UiApp {
     }
 
     fn reload_config(&mut self) {
-        if self.state != State::Idle {
+        if self.state != State::Idle || self.agent_pill.is_active() {
             self.send_win32(Win32Command::ShowMessageBox {
                 title: "Ashe Worker".to_string(),
-                text: "Wait for the text action to finish before reloading the config.".to_string(),
+                text: "Wait for the active action to finish before reloading the config."
+                    .to_string(),
             });
             return;
         }
@@ -311,6 +394,11 @@ impl UiApp {
                 self.activity.shutdown();
                 self.config = config;
                 self.activity = ActivityHandle::spawn(self.config.clone());
+                self.agent = AgentHandle::spawn(self.config.clone());
+                self.agent_pill = PillState::Idle;
+                self.send_win32(Win32Command::SetEscapeCapture(false));
+                self.send_win32(Win32Command::SetFollowCursor(false));
+                self.sync_overlay();
                 self._records = RecordsHandle::spawn(self.config.clone());
                 logger::info("Config reloaded");
                 self.send_win32(Win32Command::SetTooltip(IDLE_TOOLTIP.to_string()));
@@ -332,7 +420,7 @@ impl UiApp {
         self.send_win32(Win32Command::ShowMessageBox {
             title: "About Ashe Worker".to_string(),
             text: format!(
-                "Ashe Worker\r\nRevision: {REVISION}\r\n\r\nGrammar: Win+Shift+G\r\nQuestion: Win+Shift+Q\r\nCancel: Esc\r\n\r\nActivity: {}\r\n{}",
+                "Ashe Worker\r\nRevision: {REVISION}\r\n\r\nGrammar: Win+Shift+G\r\nQuestion: Win+Shift+Q\r\nVoice agent: Win+Shift+V\r\nCancel: Esc\r\n\r\nActivity: {}\r\n{}",
                 self.activity.status().summary,
                 self.config.summary(),
             ),
@@ -350,7 +438,7 @@ impl UiApp {
     }
 
     fn overlay_visible(&self) -> bool {
-        matches!(self.state, State::Working(_))
+        matches!(self.state, State::Working(_)) || self.agent_pill.is_visible()
     }
 
     fn advance_overlay_position(&mut self) {
@@ -383,11 +471,18 @@ impl UiApp {
 
     fn sync_overlay(&self) {
         let position = self.position.unwrap_or(Point::new(120.0, 120.0));
+        let text = if matches!(self.state, State::Working(_)) {
+            Some("processing".to_string())
+        } else if self.agent_pill.is_visible() {
+            Some(self.agent_pill.label().to_string())
+        } else {
+            None
+        };
         self.send_win32(Win32Command::UpdateOverlay {
             x: position.x,
             y: position.y,
             visible: self.overlay_visible(),
-            text: Some("processing".to_string()),
+            text,
         });
     }
 

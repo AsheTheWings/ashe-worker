@@ -30,7 +30,9 @@ pub fn info(message: impl AsRef<str>) {
 
 fn classify(message: &str) -> (&'static str, &'static str, Severity) {
     let lower = message.to_ascii_lowercase();
-    let operation = if lower.contains("hotkey") || lower.contains("keyboard") {
+    let operation = if lower.contains("agent") || lower.contains("cua mcp") {
+        "agent"
+    } else if lower.contains("hotkey") || lower.contains("keyboard") {
         "input"
     } else if lower.contains("clipboard") || lower.contains("injection") {
         "clipboard"
@@ -78,6 +80,10 @@ mod unit {
         assert_eq!(
             classify("Text action ignored; not idle"),
             ("text_action", "rejected", Severity::Warn)
+        );
+        assert_eq!(
+            classify("Agent client disabled; voice hotkey ignored"),
+            ("agent", "rejected", Severity::Warn)
         );
     }
 }

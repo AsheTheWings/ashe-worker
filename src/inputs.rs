@@ -441,6 +441,18 @@ pub const INPUTS: &[Input] = &[
         "Days an uploaded day stays on this machine.",
     ),
     config(
+        "ASHE_WORKER_AGENT_ENABLED",
+        Shape::Bool,
+        Default::Both("false"),
+        "Whether the desktop agent client connects to the server.",
+    ),
+    config(
+        "ASHE_WORKER_CUA_DRIVER_CMD",
+        Shape::NonEmpty,
+        Default::Both("cua-driver"),
+        "Executable name or path of the cua-driver CLI.",
+    ),
+    config(
         "OTEL_TRACES_EXPORTER",
         Shape::Choice(EXPORTERS),
         Default::Both("otlp"),

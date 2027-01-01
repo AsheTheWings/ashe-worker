@@ -1,6 +1,8 @@
+pub mod agent_client;
 pub mod artifact_store;
 pub mod block_artifact;
 pub mod config;
+pub mod cua_mcp;
 pub mod daily_report;
 pub mod inputs;
 pub mod logger;
