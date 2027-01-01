@@ -336,13 +336,13 @@ impl UiApp {
         self.position = Some(position);
         self.target_position = Some(position);
         if self.agent_pill.is_active() {
-            self.agent.send_command(AgentCommand::VoiceStop);
+            self.agent.send_command(AgentCommand::ToggleVoice);
             return Task::none();
         }
         self.agent_pill = PillState::Listening;
         self.send_win32(Win32Command::SetFollowCursor(true));
         self.send_win32(Win32Command::SetEscapeCapture(true));
-        self.agent.send_command(AgentCommand::VoiceStart);
+        self.agent.send_command(AgentCommand::ToggleVoice);
         self.apply_window_state()
     }
 
