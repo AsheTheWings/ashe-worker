@@ -8,10 +8,13 @@
 use crate::config::AppConfig;
 use crate::cua_mcp::{CuaMcpProcess, ToolContent, ToolDescriptor};
 use crate::logger;
+use crate::voice_rtc::VoiceSession;
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -69,8 +72,7 @@ impl PillState {
 pub enum AgentCommand {
     Cancel,
     RunTask { text: String },
-    VoiceStart,
-    VoiceStop,
+    ToggleVoice,
     Shutdown,
 }
 
@@ -102,9 +104,12 @@ pub enum ClientFrame {
     #[serde(rename = "task.run")]
     TaskRun { text: String },
     #[serde(rename = "voice.start")]
-    VoiceStart {},
+    VoiceStart { sdp_offer: String },
     #[serde(rename = "voice.stop")]
-    VoiceStop {},
+    VoiceStop {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+    },
 }
 
 /// Inbound WebSocket frames from the server to the desktop worker.
@@ -124,8 +129,81 @@ pub enum ServerFrame {
         #[serde(default)]
         detail: Option<String>,
     },
+    #[serde(rename = "voice.answer")]
+    VoiceAnswer { call_id: String, sdp_answer: String },
     #[serde(rename = "task.error")]
     TaskError { message: String },
+}
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+trait VoiceSessionControl: Send {
+    fn sdp_offer(&self) -> &str;
+    fn apply_answer<'a>(&'a mut self, sdp_answer: &'a str) -> BoxFuture<'a, Result<()>>;
+    fn stop<'a>(&'a mut self) -> BoxFuture<'a, ()>;
+}
+
+impl VoiceSessionControl for VoiceSession {
+    fn sdp_offer(&self) -> &str {
+        VoiceSession::sdp_offer(self)
+    }
+
+    fn apply_answer<'a>(&'a mut self, sdp_answer: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(VoiceSession::apply_answer(self, sdp_answer))
+    }
+
+    fn stop<'a>(&'a mut self) -> BoxFuture<'a, ()> {
+        Box::pin(VoiceSession::stop(self))
+    }
+}
+
+trait VoiceFactory: Send + Sync {
+    fn start(&self) -> BoxFuture<'_, Result<Box<dyn VoiceSessionControl>>>;
+}
+
+struct RealVoiceFactory;
+
+impl VoiceFactory for RealVoiceFactory {
+    fn start(&self) -> BoxFuture<'_, Result<Box<dyn VoiceSessionControl>>> {
+        Box::pin(async {
+            let session = VoiceSession::start().await?;
+            Ok(Box::new(session) as Box<dyn VoiceSessionControl>)
+        })
+    }
+}
+
+enum VoiceState {
+    Idle,
+    Starting {
+        session: Box<dyn VoiceSessionControl>,
+    },
+    Active {
+        call_id: String,
+        session: Box<dyn VoiceSessionControl>,
+    },
+}
+
+impl VoiceState {
+    fn is_running(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    async fn stop_and_take_call_id(&mut self) -> Option<String> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Idle => None,
+            Self::Starting { mut session } => {
+                session.stop().await;
+                None
+            }
+            Self::Active {
+                call_id,
+                mut session,
+            } => {
+                session.stop().await;
+                Some(call_id)
+            }
+        }
+    }
 }
 
 /// Derive the WebSocket URL from `ASHE_WORKER_SERVER_URL`.
@@ -151,9 +229,7 @@ fn command_to_frame(command: &AgentCommand) -> Option<ClientFrame> {
             reason: Some("escape".to_string()),
         }),
         AgentCommand::RunTask { text } => Some(ClientFrame::TaskRun { text: text.clone() }),
-        AgentCommand::VoiceStart => Some(ClientFrame::VoiceStart {}),
-        AgentCommand::VoiceStop => Some(ClientFrame::VoiceStop {}),
-        AgentCommand::Shutdown => None,
+        AgentCommand::ToggleVoice | AgentCommand::Shutdown => None,
     }
 }
 
@@ -354,6 +430,7 @@ async fn run_session(
         &tool_tx,
         &mut result_rx,
         event_tx,
+        &RealVoiceFactory,
     )
     .await;
     drop(tool_tx);
@@ -368,38 +445,74 @@ async fn run_session_loop<R, W>(
     tool_tx: &tokio_mpsc::UnboundedSender<ToolRequest>,
     result_rx: &mut tokio_mpsc::UnboundedReceiver<ClientFrame>,
     event_tx: &Sender<AgentEvent>,
+    voice_factory: &dyn VoiceFactory,
 ) -> SessionExit
 where
     R: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
     W: SinkExt<Message> + Unpin,
     W::Error: std::error::Error + Send + Sync + 'static,
 {
-    loop {
+    let mut voice_state = VoiceState::Idle;
+    let exit = loop {
         tokio::select! {
             command = command_rx.recv() => {
                 let Some(command) = command else {
-                    return SessionExit::Shutdown;
+                    break SessionExit::Shutdown;
                 };
-                if matches!(command, AgentCommand::Shutdown) {
-                    let _ = writer.close().await;
-                    return SessionExit::Shutdown;
-                }
-                if let Some(frame) = command_to_frame(&command)
-                    && send_frame(writer, &frame).await.is_err()
-                {
-                    return SessionExit::Disconnected { was_connected: true };
+                match command {
+                    AgentCommand::Shutdown => {
+                        let _ = voice_state.stop_and_take_call_id().await;
+                        let _ = writer.close().await;
+                        break SessionExit::Shutdown;
+                    }
+                    AgentCommand::ToggleVoice => {
+                        if voice_state.is_running() {
+                            let call_id = voice_state.stop_and_take_call_id().await;
+                            if send_frame(writer, &ClientFrame::VoiceStop { call_id })
+                                .await
+                                .is_err()
+                            {
+                                break SessionExit::Disconnected { was_connected: true };
+                            }
+                        } else if !start_voice(writer, voice_factory, event_tx, &mut voice_state).await {
+                            break SessionExit::Disconnected { was_connected: true };
+                        }
+                    }
+                    AgentCommand::Cancel => {
+                        if voice_state.is_running() {
+                            let call_id = voice_state.stop_and_take_call_id().await;
+                            if send_frame(writer, &ClientFrame::VoiceStop { call_id })
+                                .await
+                                .is_err()
+                            {
+                                break SessionExit::Disconnected { was_connected: true };
+                            }
+                        }
+                        if let Some(frame) = command_to_frame(&command)
+                            && send_frame(writer, &frame).await.is_err()
+                        {
+                            break SessionExit::Disconnected { was_connected: true };
+                        }
+                    }
+                    other => {
+                        if let Some(frame) = command_to_frame(&other)
+                            && send_frame(writer, &frame).await.is_err()
+                        {
+                            break SessionExit::Disconnected { was_connected: true };
+                        }
+                    }
                 }
             }
             tool_result = result_rx.recv() => {
                 if let Some(frame) = tool_result
                     && send_frame(writer, &frame).await.is_err()
                 {
-                    return SessionExit::Disconnected { was_connected: true };
+                    break SessionExit::Disconnected { was_connected: true };
                 }
             }
             incoming = reader.next() => {
                 let Some(Ok(message)) = incoming else {
-                    return SessionExit::Disconnected { was_connected: true };
+                    break SessionExit::Disconnected { was_connected: true };
                 };
                 match message {
                     Message::Text(text) => {
@@ -407,29 +520,87 @@ where
                             logger::info("Agent client ignored malformed server frame");
                             continue;
                         };
-                        handle_server_frame(frame, tool_tx, event_tx);
+                        handle_server_frame(frame, tool_tx, event_tx, &mut voice_state).await;
                     }
                     Message::Close(_) => {
-                        return SessionExit::Disconnected { was_connected: true };
+                        break SessionExit::Disconnected { was_connected: true };
                     }
                     _ => {}
                 }
             }
         }
-    }
+    };
+    let _ = voice_state.stop_and_take_call_id().await;
+    exit
 }
 
-fn handle_server_frame(
+async fn start_voice<W>(
+    writer: &mut W,
+    voice_factory: &dyn VoiceFactory,
+    event_tx: &Sender<AgentEvent>,
+    voice_state: &mut VoiceState,
+) -> bool
+where
+    W: SinkExt<Message> + Unpin,
+    W::Error: std::error::Error + Send + Sync + 'static,
+{
+    let session = match voice_factory.start().await {
+        Ok(session) => session,
+        Err(_) => {
+            logger::info("Agent voice session start failed");
+            let _ = event_tx.send(AgentEvent::PillChanged(PillState::Error));
+            return true;
+        }
+    };
+    let sdp_offer = session.sdp_offer().to_string();
+    *voice_state = VoiceState::Starting { session };
+    if send_frame(writer, &ClientFrame::VoiceStart { sdp_offer })
+        .await
+        .is_err()
+    {
+        let _ = voice_state.stop_and_take_call_id().await;
+        return false;
+    }
+    true
+}
+
+async fn handle_server_frame(
     frame: ServerFrame,
     tool_tx: &tokio_mpsc::UnboundedSender<ToolRequest>,
     event_tx: &Sender<AgentEvent>,
+    voice_state: &mut VoiceState,
 ) {
     match frame {
         ServerFrame::PillState { state, .. } => {
             let _ = event_tx.send(AgentEvent::PillChanged(state));
         }
+        ServerFrame::VoiceAnswer {
+            call_id,
+            sdp_answer,
+        } => {
+            let previous = std::mem::replace(voice_state, VoiceState::Idle);
+            match previous {
+                VoiceState::Starting { mut session } => {
+                    match session.apply_answer(&sdp_answer).await {
+                        Ok(()) => {
+                            *voice_state = VoiceState::Active { call_id, session };
+                        }
+                        Err(_) => {
+                            logger::info("Agent voice answer apply failed");
+                            session.stop().await;
+                            let _ = event_tx.send(AgentEvent::PillChanged(PillState::Error));
+                        }
+                    }
+                }
+                other => {
+                    logger::info("Agent voice answer ignored; session not starting");
+                    *voice_state = other;
+                }
+            }
+        }
         ServerFrame::TaskError { .. } => {
             logger::info("Agent task reported error");
+            let _ = voice_state.stop_and_take_call_id().await;
             let _ = event_tx.send(AgentEvent::PillChanged(PillState::Error));
         }
         ServerFrame::ToolCall {
@@ -563,6 +734,27 @@ mod unit {
                 detail: None
             }
         );
+
+        let voice_start = ClientFrame::VoiceStart {
+            sdp_offer: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n".to_string(),
+        };
+        let voice_start_json = serde_json::to_value(&voice_start).unwrap();
+        assert_eq!(voice_start_json["type"], "voice.start");
+        assert!(voice_start_json["sdp_offer"].is_string());
+
+        let voice_answer: ServerFrame = serde_json::from_value(json!({
+            "type": "voice.answer",
+            "call_id": "call-42",
+            "sdp_answer": "v=0\r\n"
+        }))
+        .unwrap();
+        assert_eq!(
+            voice_answer,
+            ServerFrame::VoiceAnswer {
+                call_id: "call-42".to_string(),
+                sdp_answer: "v=0\r\n".to_string(),
+            }
+        );
     }
 
     #[test]
@@ -573,14 +765,7 @@ mod unit {
                 reason: Some("escape".to_string())
             })
         );
-        assert_eq!(
-            command_to_frame(&AgentCommand::VoiceStart),
-            Some(ClientFrame::VoiceStart {})
-        );
-        assert_eq!(
-            command_to_frame(&AgentCommand::VoiceStop),
-            Some(ClientFrame::VoiceStop {})
-        );
+        assert_eq!(command_to_frame(&AgentCommand::ToggleVoice), None);
         assert_eq!(command_to_frame(&AgentCommand::Shutdown), None);
     }
 
@@ -601,17 +786,76 @@ mod unit {
 
 #[cfg(test)]
 mod component {
-    use super::{AgentCommand, ClientFrame, SessionExit, ToolRequest, run_session_loop};
+    use super::{
+        AgentCommand, BoxFuture, ClientFrame, SessionExit, ToolRequest, VoiceFactory,
+        VoiceSessionControl, run_session_loop,
+    };
     use crate::cua_mcp::ToolContent;
+    use anyhow::Result;
     use futures_util::{Sink, Stream};
     use serde_json::json;
     use std::pin::Pin;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::task::{Context, Poll};
     use std::time::Duration;
     use tokio::sync::{Notify, mpsc as tokio_mpsc};
     use tokio_tungstenite::tungstenite::Message;
+
+    struct FakeVoiceStats {
+        started: AtomicUsize,
+        answered: AtomicUsize,
+        stopped: AtomicUsize,
+    }
+
+    impl FakeVoiceStats {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                started: AtomicUsize::new(0),
+                answered: AtomicUsize::new(0),
+                stopped: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    struct FakeVoiceSession {
+        offer: String,
+        stats: Arc<FakeVoiceStats>,
+    }
+
+    impl VoiceSessionControl for FakeVoiceSession {
+        fn sdp_offer(&self) -> &str {
+            &self.offer
+        }
+
+        fn apply_answer<'a>(&'a mut self, _sdp_answer: &'a str) -> BoxFuture<'a, Result<()>> {
+            self.stats.answered.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn stop<'a>(&'a mut self) -> BoxFuture<'a, ()> {
+            self.stats.stopped.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {})
+        }
+    }
+
+    struct FakeVoiceFactory {
+        stats: Arc<FakeVoiceStats>,
+    }
+
+    impl VoiceFactory for FakeVoiceFactory {
+        fn start(&self) -> BoxFuture<'_, Result<Box<dyn VoiceSessionControl>>> {
+            self.stats.started.fetch_add(1, Ordering::SeqCst);
+            let stats = self.stats.clone();
+            Box::pin(async move {
+                Ok(Box::new(FakeVoiceSession {
+                    offer: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n".to_string(),
+                    stats,
+                }) as Box<dyn VoiceSessionControl>)
+            })
+        }
+    }
 
     struct ChannelStream(
         tokio_mpsc::UnboundedReceiver<Result<Message, tokio_tungstenite::tungstenite::Error>>,
@@ -692,6 +936,8 @@ mod component {
             });
 
             let loop_handle = tokio::spawn(async move {
+                let stats = FakeVoiceStats::new();
+                let factory = FakeVoiceFactory { stats };
                 run_session_loop(
                     &mut server_stream,
                     &mut client_sink,
@@ -699,6 +945,7 @@ mod component {
                     &tool_tx,
                     &mut result_rx,
                     &event_tx,
+                    &factory,
                 )
                 .await
             });
@@ -745,6 +992,191 @@ mod component {
                 .unwrap();
             assert!(matches!(exit, SessionExit::Shutdown));
             worker.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn voice_toggle_handles_start_answer_stop_and_disconnect_cleanup() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let stats = FakeVoiceStats::new();
+            let factory = FakeVoiceFactory {
+                stats: stats.clone(),
+            };
+            let (server_tx, server_rx) = tokio_mpsc::unbounded_channel();
+            let (client_tx, mut client_rx) = tokio_mpsc::unbounded_channel::<Message>();
+            let mut server_stream = ChannelStream(server_rx);
+            let mut client_sink = ChannelSink(client_tx);
+            let (command_tx, mut command_rx) = tokio_mpsc::unbounded_channel();
+            let (tool_tx, _tool_rx) = tokio_mpsc::unbounded_channel::<ToolRequest>();
+            let (_result_tx, mut result_rx) = tokio_mpsc::unbounded_channel::<ClientFrame>();
+            let (event_tx, _event_rx) = mpsc::channel();
+
+            let loop_handle = tokio::spawn(async move {
+                run_session_loop(
+                    &mut server_stream,
+                    &mut client_sink,
+                    &mut command_rx,
+                    &tool_tx,
+                    &mut result_rx,
+                    &event_tx,
+                    &factory,
+                )
+                .await
+            });
+
+            command_tx.send(AgentCommand::ToggleVoice).unwrap();
+            let start_msg = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let Message::Text(start_text) = start_msg else {
+                panic!("expected text frame for voice.start");
+            };
+            let start_val: serde_json::Value = serde_json::from_str(&start_text).unwrap();
+            assert_eq!(start_val["type"], "voice.start");
+            assert!(start_val["sdp_offer"].as_str().unwrap().contains("m=audio"));
+
+            let answer_json = serde_json::to_string(&json!({
+                "type": "voice.answer",
+                "call_id": "voice-1",
+                "sdp_answer": "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+            }))
+            .unwrap();
+            server_tx
+                .send(Ok(Message::Text(answer_json.into())))
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(stats.started.load(Ordering::SeqCst), 1);
+            assert_eq!(stats.answered.load(Ordering::SeqCst), 1);
+
+            command_tx.send(AgentCommand::ToggleVoice).unwrap();
+            let stop_msg = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let Message::Text(stop_text) = stop_msg else {
+                panic!("expected text frame for voice.stop");
+            };
+            let stop_val: serde_json::Value = serde_json::from_str(&stop_text).unwrap();
+            assert_eq!(stop_val["type"], "voice.stop");
+            assert_eq!(stop_val["call_id"], "voice-1");
+            assert_eq!(stats.stopped.load(Ordering::SeqCst), 1);
+
+            // Start a second session and verify disconnect tears it down.
+            command_tx.send(AgentCommand::ToggleVoice).unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            drop(server_tx);
+            let exit = tokio::time::timeout(Duration::from_secs(2), loop_handle)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(exit, SessionExit::Disconnected { .. }));
+            assert_eq!(stats.stopped.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    #[test]
+    fn cancel_and_task_error_tear_down_active_voice_session() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let stats = FakeVoiceStats::new();
+            let factory = FakeVoiceFactory {
+                stats: stats.clone(),
+            };
+            let (server_tx, server_rx) = tokio_mpsc::unbounded_channel();
+            let (client_tx, mut client_rx) = tokio_mpsc::unbounded_channel::<Message>();
+            let mut server_stream = ChannelStream(server_rx);
+            let mut client_sink = ChannelSink(client_tx);
+            let (command_tx, mut command_rx) = tokio_mpsc::unbounded_channel();
+            let (tool_tx, _tool_rx) = tokio_mpsc::unbounded_channel::<ToolRequest>();
+            let (_result_tx, mut result_rx) = tokio_mpsc::unbounded_channel::<ClientFrame>();
+            let (event_tx, _event_rx) = mpsc::channel();
+
+            let loop_handle = tokio::spawn(async move {
+                run_session_loop(
+                    &mut server_stream,
+                    &mut client_sink,
+                    &mut command_rx,
+                    &tool_tx,
+                    &mut result_rx,
+                    &event_tx,
+                    &factory,
+                )
+                .await
+            });
+
+            command_tx.send(AgentCommand::ToggleVoice).unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let answer_json = serde_json::to_string(&json!({
+                "type": "voice.answer",
+                "call_id": "voice-2",
+                "sdp_answer": "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+            }))
+            .unwrap();
+            server_tx
+                .send(Ok(Message::Text(answer_json.into())))
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            command_tx.send(AgentCommand::Cancel).unwrap();
+            let first = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let Message::Text(first_text) = first else {
+                panic!("expected text frame for voice.stop");
+            };
+            let first_val: serde_json::Value = serde_json::from_str(&first_text).unwrap();
+            assert_eq!(first_val["type"], "voice.stop");
+            assert_eq!(first_val["call_id"], "voice-2");
+
+            let second = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let Message::Text(second_text) = second else {
+                panic!("expected text frame for task.cancel");
+            };
+            let second_val: serde_json::Value = serde_json::from_str(&second_text).unwrap();
+            assert_eq!(second_val["type"], "task.cancel");
+            assert_eq!(stats.stopped.load(Ordering::SeqCst), 1);
+
+            // Verify task.error also tears down voice session.
+            command_tx.send(AgentCommand::ToggleVoice).unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let error_json = serde_json::to_string(&json!({
+                "type": "task.error",
+                "message": "voice bootstrap failed"
+            }))
+            .unwrap();
+            server_tx
+                .send(Ok(Message::Text(error_json.into())))
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(stats.stopped.load(Ordering::SeqCst), 2);
+
+            command_tx.send(AgentCommand::Shutdown).unwrap();
+            let exit = tokio::time::timeout(Duration::from_secs(2), loop_handle)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(exit, SessionExit::Shutdown));
         });
     }
 }

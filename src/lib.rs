@@ -8,3 +8,4 @@ pub mod inputs;
 pub mod logger;
 pub mod records;
 pub mod system;
+pub mod voice_rtc;

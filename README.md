@@ -14,8 +14,9 @@ by CI on every pull request and on every push to `dev`.
 - Ask a question about the selected text and append the answer after it
   (`Win+Shift+Q`).
 - Toggle the desktop voice agent session (`Win+Shift+V`) when
-  `ASHE_WORKER_AGENT_ENABLED=true`, bridging server tool calls to
-  `cua-driver mcp` over stdio.
+  `ASHE_WORKER_AGENT_ENABLED=true`, streaming 48 kHz mono Opus audio over
+  WebRTC (with WASAPI capture/playback on Windows and pure-Rust AEC3/NS/AGC2)
+  while bridging server tool calls to `cua-driver mcp` over stdio.
 - Describe activity and learning per block, keep a rolling summary and a
   chronological journal, and write a report for each finished day.
 - Skip configured applications and pause while Windows is locked.
