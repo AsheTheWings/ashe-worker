@@ -1,7 +1,140 @@
 //! Typed configuration built from the validated inputs.
 
 use crate::inputs::{self, Environment, InputError, Sources};
+use std::fmt;
 use std::path::PathBuf;
+
+pub const MOD_ALT: u32 = 0x0001;
+pub const MOD_CONTROL: u32 = 0x0002;
+pub const MOD_SHIFT: u32 = 0x0004;
+pub const MOD_WIN: u32 = 0x0008;
+pub const MOD_NOREPEAT: u32 = 0x4000;
+
+/// A parsed, platform-independent global hotkey binding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HotkeyBinding {
+    pub modifiers: u32,
+    pub vk_code: u32,
+    label: String,
+}
+
+impl HotkeyBinding {
+    pub fn parse(input: &str) -> Result<Self, String> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err("hotkey must not be empty".to_string());
+        }
+        let mut modifiers = 0u32;
+        let mut key: Option<(u32, String)> = None;
+
+        for raw_token in trimmed.split('+') {
+            let token = raw_token.trim();
+            if token.is_empty() {
+                return Err("hotkey contains an empty token".to_string());
+            }
+            if let Some(bit) = parse_modifier(token) {
+                if modifiers & bit != 0 {
+                    return Err("hotkey contains a duplicate modifier".to_string());
+                }
+                modifiers |= bit;
+            } else if let Some((vk, name)) = parse_key(token) {
+                if key.is_some() {
+                    return Err("hotkey must specify exactly one key".to_string());
+                }
+                key = Some((vk, name));
+            } else {
+                return Err("hotkey contains an unknown modifier or key".to_string());
+            }
+        }
+
+        if modifiers == 0 {
+            return Err("hotkey must include at least one modifier".to_string());
+        }
+        let Some((vk_code, key_name)) = key else {
+            return Err("hotkey must include a key".to_string());
+        };
+
+        let mut parts = Vec::new();
+        for (bit, name) in [
+            (MOD_WIN, "Win"),
+            (MOD_CONTROL, "Ctrl"),
+            (MOD_ALT, "Alt"),
+            (MOD_SHIFT, "Shift"),
+        ] {
+            if modifiers & bit != 0 {
+                parts.push(name);
+            }
+        }
+        parts.push(&key_name);
+
+        Ok(Self {
+            modifiers,
+            vk_code,
+            label: parts.join("+"),
+        })
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Win32 modifier bitmask with `MOD_NOREPEAT` always enabled.
+    pub fn registration_modifiers(&self) -> u32 {
+        self.modifiers | MOD_NOREPEAT
+    }
+}
+
+impl fmt::Display for HotkeyBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+fn parse_modifier(token: &str) -> Option<u32> {
+    match token.to_ascii_lowercase().as_str() {
+        "win" | "super" | "meta" => Some(MOD_WIN),
+        "ctrl" | "control" => Some(MOD_CONTROL),
+        "alt" => Some(MOD_ALT),
+        "shift" => Some(MOD_SHIFT),
+        _ => None,
+    }
+}
+
+fn parse_key(token: &str) -> Option<(u32, String)> {
+    let upper = token.to_ascii_uppercase();
+    if upper.len() == 1 {
+        let ch = upper.as_bytes()[0];
+        if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
+            return Some((ch as u32, upper));
+        }
+        return None;
+    }
+    if let Some(num_str) = upper.strip_prefix('F')
+        && !num_str.is_empty()
+        && num_str.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(num) = num_str.parse::<u32>()
+        && (1..=24).contains(&num)
+    {
+        return Some((0x70 + (num - 1), format!("F{num}")));
+    }
+    match upper.as_str() {
+        "SPACE" => Some((0x20, "Space".to_string())),
+        "TAB" => Some((0x09, "Tab".to_string())),
+        "ENTER" => Some((0x0D, "Enter".to_string())),
+        "BACKSPACE" => Some((0x08, "Backspace".to_string())),
+        "INSERT" => Some((0x2D, "Insert".to_string())),
+        "DELETE" => Some((0x2E, "Delete".to_string())),
+        "HOME" => Some((0x24, "Home".to_string())),
+        "END" => Some((0x23, "End".to_string())),
+        "PAGEUP" => Some((0x21, "PageUp".to_string())),
+        "PAGEDOWN" => Some((0x22, "PageDown".to_string())),
+        "UP" => Some((0x26, "Up".to_string())),
+        "DOWN" => Some((0x28, "Down".to_string())),
+        "LEFT" => Some((0x25, "Left".to_string())),
+        "RIGHT" => Some((0x27, "Right".to_string())),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exporter {
@@ -37,6 +170,9 @@ pub struct AppConfig {
     pub grammar_model: String,
     pub question_model: String,
     pub journal_model: String,
+    pub grammar_hotkey: HotkeyBinding,
+    pub question_hotkey: HotkeyBinding,
+    pub voice_hotkey: HotkeyBinding,
     pub llm_temperature: f32,
     pub llm_reasoning_effort: Option<String>,
     pub activity_enabled: bool,
@@ -92,6 +228,12 @@ impl AppConfig {
             grammar_model: environment.text("ASHE_WORKER_GRAMMAR_MODEL").to_string(),
             question_model: environment.text("ASHE_WORKER_QUESTION_MODEL").to_string(),
             journal_model: environment.text("ASHE_WORKER_JOURNAL_MODEL").to_string(),
+            grammar_hotkey: HotkeyBinding::parse(environment.text("ASHE_WORKER_GRAMMAR_HOTKEY"))
+                .expect("validated grammar hotkey"),
+            question_hotkey: HotkeyBinding::parse(environment.text("ASHE_WORKER_QUESTION_HOTKEY"))
+                .expect("validated question hotkey"),
+            voice_hotkey: HotkeyBinding::parse(environment.text("ASHE_WORKER_VOICE_HOTKEY"))
+                .expect("validated voice hotkey"),
             llm_temperature: environment.number("ASHE_WORKER_LLM_TEMPERATURE") as f32,
             llm_reasoning_effort: (!reasoning.is_empty()).then(|| reasoning.to_string()),
             activity_enabled: environment.bool("ASHE_WORKER_ACTIVITY_ENABLED"),
@@ -154,6 +296,9 @@ impl AppConfig {
             grammar_model: "synthetic-grammar".to_string(),
             question_model: "synthetic-question".to_string(),
             journal_model: "synthetic-journal".to_string(),
+            grammar_hotkey: HotkeyBinding::parse("Win+Shift+G").expect("default grammar hotkey"),
+            question_hotkey: HotkeyBinding::parse("Win+Shift+Q").expect("default question hotkey"),
+            voice_hotkey: HotkeyBinding::parse("Win+Shift+H").expect("default voice hotkey"),
             llm_temperature: 0.2,
             llm_reasoning_effort: None,
             activity_enabled: true,
@@ -204,5 +349,96 @@ impl AppConfig {
             self.server_url,
             self.telemetry.deployment_environment,
         )
+    }
+}
+
+#[cfg(test)]
+mod unit {
+    use super::*;
+
+    #[test]
+    fn parses_valid_hotkeys_and_canonicalizes_labels() {
+        let h = HotkeyBinding::parse("Win+Shift+H").unwrap();
+        assert_eq!(h.modifiers, MOD_WIN | MOD_SHIFT);
+        assert_eq!(
+            h.registration_modifiers(),
+            MOD_WIN | MOD_SHIFT | MOD_NOREPEAT
+        );
+        assert_eq!(h.vk_code, b'H' as u32);
+        assert_eq!(h.label(), "Win+Shift+H");
+        assert_eq!(h.to_string(), "Win+Shift+H");
+
+        let c = HotkeyBinding::parse("ctrl+alt+v").unwrap();
+        assert_eq!(c.modifiers, MOD_CONTROL | MOD_ALT);
+        assert_eq!(c.vk_code, b'V' as u32);
+        assert_eq!(c.label(), "Ctrl+Alt+V");
+
+        let s = HotkeyBinding::parse("shift + super + space").unwrap();
+        assert_eq!(s.modifiers, MOD_WIN | MOD_SHIFT);
+        assert_eq!(s.vk_code, 0x20);
+        assert_eq!(s.label(), "Win+Shift+Space");
+
+        let m = HotkeyBinding::parse("meta+control+f9").unwrap();
+        assert_eq!(m.modifiers, MOD_WIN | MOD_CONTROL);
+        assert_eq!(m.vk_code, 0x70 + 8);
+        assert_eq!(m.label(), "Win+Ctrl+F9");
+
+        let f24 = HotkeyBinding::parse("Alt+F24").unwrap();
+        assert_eq!(f24.vk_code, 0x70 + 23);
+        assert_eq!(f24.label(), "Alt+F24");
+
+        let d = HotkeyBinding::parse("Ctrl+0").unwrap();
+        assert_eq!(d.vk_code, b'0' as u32);
+        assert_eq!(d.label(), "Ctrl+0");
+    }
+
+    #[test]
+    fn rejects_invalid_hotkeys() {
+        for bad in [
+            "",
+            "   ",
+            "G",
+            "Win+Shift",
+            "Win++G",
+            "+G",
+            "Win+",
+            "Win+Win+G",
+            "Win+Super+G",
+            "Ctrl+Control+A",
+            "Win+G+H",
+            "Win+F0",
+            "Win+F25",
+            "Win+UnknownKey",
+            "Hyper+G",
+        ] {
+            assert!(
+                HotkeyBinding::parse(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_all_named_keys() {
+        for (name, expected_vk) in [
+            ("Space", 0x20),
+            ("Tab", 0x09),
+            ("Enter", 0x0D),
+            ("Backspace", 0x08),
+            ("Insert", 0x2D),
+            ("Delete", 0x2E),
+            ("Home", 0x24),
+            ("End", 0x23),
+            ("PageUp", 0x21),
+            ("PageDown", 0x22),
+            ("Up", 0x26),
+            ("Down", 0x28),
+            ("Left", 0x25),
+            ("Right", 0x27),
+        ] {
+            let binding = HotkeyBinding::parse(&format!("Ctrl+{name}")).unwrap();
+            assert_eq!(binding.vk_code, expected_vk, "for key {name}");
+            assert_eq!(binding.label(), format!("Ctrl+{name}"));
+        }
     }
 }

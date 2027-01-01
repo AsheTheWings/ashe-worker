@@ -82,6 +82,8 @@ pub enum Shape {
     Choice(&'static [&'static str]),
     /// Entries separated by `;`, possibly none.
     List,
+    /// A global hotkey binding such as `Win+Shift+H`.
+    Hotkey,
 }
 
 impl Shape {
@@ -97,6 +99,7 @@ impl Shape {
             Self::Path => "an absolute path".to_string(),
             Self::Choice(values) => format!("one of {}", values.join(", ")),
             Self::List => "entries separated by ;".to_string(),
+            Self::Hotkey => "a hotkey such as Win+Shift+H".to_string(),
         }
     }
 
@@ -115,6 +118,7 @@ impl Shape {
             Self::HttpOrigin => http_url(value, true),
             Self::Path => is_absolute_path(value),
             Self::Choice(values) => values.contains(&value),
+            Self::Hotkey => crate::config::HotkeyBinding::parse(value).is_ok(),
         }
     }
 }
@@ -286,6 +290,24 @@ pub const INPUTS: &[Input] = &[
         Shape::NonEmpty,
         Default::Required,
         "Model that describes activity blocks and keeps the rolling summary; it must accept images.",
+    ),
+    config(
+        "ASHE_WORKER_GRAMMAR_HOTKEY",
+        Shape::Hotkey,
+        Default::Both("Win+Shift+G"),
+        "Global hotkey that corrects selected text.",
+    ),
+    config(
+        "ASHE_WORKER_QUESTION_HOTKEY",
+        Shape::Hotkey,
+        Default::Both("Win+Shift+Q"),
+        "Global hotkey that answers a question about selected text.",
+    ),
+    config(
+        "ASHE_WORKER_VOICE_HOTKEY",
+        Shape::Hotkey,
+        Default::Both("Win+Shift+H"),
+        "Global hotkey that toggles the desktop voice agent session.",
     ),
     config(
         "ASHE_WORKER_LLM_TEMPERATURE",
@@ -695,6 +717,29 @@ pub fn load(sources: &Sources<'_>) -> Result<Environment, InputError> {
             problems.push(format!("{} must be {}", input.name, input.shape.describe()));
         }
     }
+    let hotkey_names = [
+        "ASHE_WORKER_GRAMMAR_HOTKEY",
+        "ASHE_WORKER_QUESTION_HOTKEY",
+        "ASHE_WORKER_VOICE_HOTKEY",
+    ];
+    let parsed_hotkeys: Vec<(&str, crate::config::HotkeyBinding)> = hotkey_names
+        .into_iter()
+        .filter_map(|name| {
+            values
+                .get(name)
+                .and_then(|value| crate::config::HotkeyBinding::parse(value).ok())
+                .map(|binding| (name, binding))
+        })
+        .collect();
+    for (index, (name_a, binding_a)) in parsed_hotkeys.iter().enumerate() {
+        for (name_b, binding_b) in &parsed_hotkeys[index + 1..] {
+            if binding_a == binding_b {
+                problems.push(format!(
+                    "{name_a} and {name_b} must not use the same binding"
+                ));
+            }
+        }
+    }
     if problems.is_empty() {
         Ok(Environment { profile, values })
     } else {
@@ -1079,6 +1124,49 @@ mod unit {
         assert!(!Shape::Path.check("data"));
         assert!(Shape::Bool.check("true") && !Shape::Bool.check("yes"));
         assert!(!Shape::Integer { min: 1, max: 2 }.check("3"));
+        assert!(Shape::Hotkey.check("Win+Shift+H") && !Shape::Hotkey.check("H"));
+    }
+
+    #[test]
+    fn default_hotkeys_and_overrides_load_and_duplicates_are_rejected() {
+        let defaults = load_with(
+            &[],
+            FileLayer::Present(overlay_lines()),
+            FileLayer::Present(protected_lines()),
+        )
+        .unwrap();
+        assert_eq!(defaults.text("ASHE_WORKER_GRAMMAR_HOTKEY"), "Win+Shift+G");
+        assert_eq!(defaults.text("ASHE_WORKER_QUESTION_HOTKEY"), "Win+Shift+Q");
+        assert_eq!(defaults.text("ASHE_WORKER_VOICE_HOTKEY"), "Win+Shift+H");
+
+        let overridden = load_with(
+            &[
+                ("ASHE_WORKER_GRAMMAR_HOTKEY", "Ctrl+Alt+G"),
+                ("ASHE_WORKER_QUESTION_HOTKEY", "Ctrl+Alt+Q"),
+                ("ASHE_WORKER_VOICE_HOTKEY", "Alt+Shift+Space"),
+            ],
+            FileLayer::Present(overlay_lines()),
+            FileLayer::Present(protected_lines()),
+        )
+        .unwrap();
+        let config = crate::config::AppConfig::from_environment(&overridden);
+        assert_eq!(config.grammar_hotkey.label(), "Ctrl+Alt+G");
+        assert_eq!(config.question_hotkey.label(), "Ctrl+Alt+Q");
+        assert_eq!(config.voice_hotkey.label(), "Alt+Shift+Space");
+
+        let duplicate = load_with(
+            &[
+                ("ASHE_WORKER_GRAMMAR_HOTKEY", "Super+Shift+H"),
+                ("ASHE_WORKER_VOICE_HOTKEY", "win+shift+h"),
+            ],
+            FileLayer::Present(overlay_lines()),
+            FileLayer::Present(protected_lines()),
+        )
+        .unwrap_err();
+        assert!(has(
+            &duplicate,
+            "ASHE_WORKER_GRAMMAR_HOTKEY and ASHE_WORKER_VOICE_HOTKEY must not use the same binding"
+        ));
     }
 
     #[test]

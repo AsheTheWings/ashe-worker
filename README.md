@@ -13,7 +13,7 @@ by CI on every pull request and on every push to `dev`.
 - Correct the selected text in place (`Win+Shift+G`).
 - Ask a question about the selected text and append the answer after it
   (`Win+Shift+Q`).
-- Toggle the desktop voice agent session (`Win+Shift+V`) when
+- Toggle the desktop voice agent session (`Win+Shift+H`) when
   `ASHE_WORKER_AGENT_ENABLED=true`, streaming 48 kHz mono Opus audio over
   WebRTC (with WASAPI capture/playback on Windows and pure-Rust AEC3/NS/AGC2)
   while bridging server tool calls to `cua-driver mcp` over stdio.

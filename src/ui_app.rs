@@ -6,7 +6,7 @@ use crate::llm_client;
 use crate::logger;
 use crate::overlay_view;
 use crate::records::RecordsHandle;
-use crate::win32_service::{self, Win32Command, Win32Event};
+use crate::win32_service::{self, HotkeyBindings, Win32Command, Win32Event};
 use crossbeam_channel::{Receiver, Sender};
 use iced::{Element, Point, Subscription, Task, window};
 use std::thread::JoinHandle;
@@ -16,8 +16,6 @@ const REVISION: &str = env!("ASHE_WORKER_REVISION");
 const OVERLAY_TICK_MS: u64 = 16;
 const OVERLAY_SMOOTHING: f32 = 0.28;
 const OVERLAY_SNAP_DISTANCE: f32 = 1.0;
-const IDLE_TOOLTIP: &str =
-    "Ashe Worker - Win+Shift+G grammar, Win+Shift+Q question, Win+Shift+V voice";
 type ActionResult = std::result::Result<String, String>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,7 +62,12 @@ impl UiApp {
     pub fn new(config: AppConfig) -> (Self, Task<Message>) {
         let (event_tx, win32_rx) = crossbeam_channel::unbounded();
         let (win32_tx, command_rx) = crossbeam_channel::unbounded();
-        let win32_thread = win32_service::spawn(event_tx, command_rx);
+        let hotkeys = HotkeyBindings {
+            grammar: config.grammar_hotkey.clone(),
+            question: config.question_hotkey.clone(),
+            voice: config.voice_hotkey.clone(),
+        };
+        let win32_thread = win32_service::spawn(event_tx, command_rx, hotkeys);
         let activity = ActivityHandle::spawn(config.clone());
         let agent = AgentHandle::spawn(config.clone());
         let records = RecordsHandle::spawn(config.clone());
@@ -84,8 +87,23 @@ impl UiApp {
             _records: records,
             last_activity_status: String::new(),
         };
-        app.send_win32(Win32Command::SetTooltip(IDLE_TOOLTIP.to_string()));
+        app.send_win32(Win32Command::SetTooltip(app.idle_tooltip()));
         (app, window::latest().map(Message::WindowReady))
+    }
+
+    fn idle_tooltip(&self) -> String {
+        format!(
+            "Ashe Worker - {} grammar, {} question, {} voice",
+            self.config.grammar_hotkey, self.config.question_hotkey, self.config.voice_hotkey,
+        )
+    }
+
+    fn hotkeys(&self) -> HotkeyBindings {
+        HotkeyBindings {
+            grammar: self.config.grammar_hotkey.clone(),
+            question: self.config.question_hotkey.clone(),
+            voice: self.config.voice_hotkey.clone(),
+        }
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -188,7 +206,7 @@ impl UiApp {
             Win32Event::QuitRequested => self.quit(),
             Win32Event::InjectionCompleted(result) => {
                 match result {
-                    Ok(()) => self.send_win32(Win32Command::SetTooltip(IDLE_TOOLTIP.to_string())),
+                    Ok(()) => self.send_win32(Win32Command::SetTooltip(self.idle_tooltip())),
                     Err(error) => {
                         logger::info(format!("Text injection failed: {error}"));
                         self.send_win32(Win32Command::SetTooltip(
@@ -297,7 +315,7 @@ impl UiApp {
     fn handle_agent_event(&mut self, event: AgentEvent) -> Task<Message> {
         match event {
             AgentEvent::Connected => {
-                self.send_win32(Win32Command::SetTooltip(IDLE_TOOLTIP.to_string()));
+                self.send_win32(Win32Command::SetTooltip(self.idle_tooltip()));
                 Task::none()
             }
             AgentEvent::Disconnected => {
@@ -305,7 +323,7 @@ impl UiApp {
                 if !matches!(self.state, State::Working(_)) {
                     self.send_win32(Win32Command::SetEscapeCapture(false));
                     self.send_win32(Win32Command::SetFollowCursor(false));
-                    self.send_win32(Win32Command::SetTooltip(IDLE_TOOLTIP.to_string()));
+                    self.send_win32(Win32Command::SetTooltip(self.idle_tooltip()));
                 }
                 self.apply_window_state()
             }
@@ -317,7 +335,7 @@ impl UiApp {
                 let tooltip = if pill.is_visible() {
                     format!("Ashe Worker - {}", pill.label())
                 } else {
-                    IDLE_TOOLTIP.to_string()
+                    self.idle_tooltip()
                 };
                 self.send_win32(Win32Command::SetTooltip(tooltip));
                 self.apply_window_state()
@@ -352,7 +370,7 @@ impl UiApp {
             logger::info("Agent task cancelled");
             self.agent.cancel();
             self.agent_pill = PillState::Idle;
-            self.send_win32(Win32Command::SetTooltip(IDLE_TOOLTIP.to_string()));
+            self.send_win32(Win32Command::SetTooltip(self.idle_tooltip()));
             if !matches!(self.state, State::Working(_)) {
                 self.send_win32(Win32Command::SetEscapeCapture(false));
                 self.send_win32(Win32Command::SetFollowCursor(false));
@@ -368,7 +386,7 @@ impl UiApp {
             return Task::none();
         }
         logger::info("Text action cancelled");
-        self.send_win32(Win32Command::SetTooltip(IDLE_TOOLTIP.to_string()));
+        self.send_win32(Win32Command::SetTooltip(self.idle_tooltip()));
         self.finish()
     }
 
@@ -400,8 +418,9 @@ impl UiApp {
                 self.send_win32(Win32Command::SetFollowCursor(false));
                 self.sync_overlay();
                 self._records = RecordsHandle::spawn(self.config.clone());
+                self.send_win32(Win32Command::UpdateHotkeys(self.hotkeys()));
                 logger::info("Config reloaded");
-                self.send_win32(Win32Command::SetTooltip(IDLE_TOOLTIP.to_string()));
+                self.send_win32(Win32Command::SetTooltip(self.idle_tooltip()));
             }
             Err(error) => {
                 logger::info("Config reload failed: invalid inputs");
@@ -420,7 +439,10 @@ impl UiApp {
         self.send_win32(Win32Command::ShowMessageBox {
             title: "About Ashe Worker".to_string(),
             text: format!(
-                "Ashe Worker\r\nRevision: {REVISION}\r\n\r\nGrammar: Win+Shift+G\r\nQuestion: Win+Shift+Q\r\nVoice agent: Win+Shift+V\r\nCancel: Esc\r\n\r\nActivity: {}\r\n{}",
+                "Ashe Worker\r\nRevision: {REVISION}\r\n\r\nGrammar: {}\r\nQuestion: {}\r\nVoice agent: {}\r\nCancel: Esc\r\n\r\nActivity: {}\r\n{}",
+                self.config.grammar_hotkey,
+                self.config.question_hotkey,
+                self.config.voice_hotkey,
                 self.activity.status().summary,
                 self.config.summary(),
             ),
