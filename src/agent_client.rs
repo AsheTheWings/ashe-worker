@@ -89,50 +89,94 @@ pub enum AgentEvent {
 #[serde(tag = "type")]
 pub enum ClientFrame {
     #[serde(rename = "worker.hello")]
-    WorkerHello { tools: Vec<ToolDescriptor> },
+    WorkerHello {
+        #[serde(rename = "workerId")]
+        worker_id: String,
+        tools: Vec<ToolDescriptor>,
+    },
     #[serde(rename = "tool.result")]
     ToolResult {
+        #[serde(rename = "callId")]
         call_id: String,
+        ok: bool,
         content: Vec<ToolContent>,
-        is_error: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    #[serde(rename = "task.run")]
+    TaskRun {
+        #[serde(rename = "taskId")]
+        task_id: String,
+        goal: String,
     },
     #[serde(rename = "task.cancel")]
     TaskCancel {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
+        #[serde(rename = "taskId", skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
     },
-    #[serde(rename = "task.run")]
-    TaskRun { text: String },
     #[serde(rename = "voice.start")]
-    VoiceStart { sdp_offer: String },
+    VoiceStart {
+        #[serde(rename = "sdpOffer")]
+        sdp_offer: String,
+    },
     #[serde(rename = "voice.stop")]
     VoiceStop {
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(rename = "callId", skip_serializing_if = "Option::is_none")]
         call_id: Option<String>,
     },
+}
+
+/// Terminal status reported in `task.done`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskDoneStatus {
+    Completed,
+    Aborted,
+    Failed,
 }
 
 /// Inbound WebSocket frames from the server to the desktop worker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ServerFrame {
-    #[serde(rename = "tool.call")]
-    ToolCall {
-        call_id: String,
-        name: String,
-        #[serde(default)]
-        arguments: Value,
+    #[serde(rename = "worker.ack")]
+    WorkerAck {
+        #[serde(rename = "sessionId")]
+        session_id: String,
     },
     #[serde(rename = "pill.state")]
     PillState {
         state: PillState,
         #[serde(default)]
-        detail: Option<String>,
+        label: Option<String>,
+    },
+    #[serde(rename = "tool.call")]
+    ToolCall {
+        #[serde(rename = "callId")]
+        call_id: String,
+        name: String,
+        #[serde(default)]
+        arguments: Value,
     },
     #[serde(rename = "voice.answer")]
-    VoiceAnswer { call_id: String, sdp_answer: String },
-    #[serde(rename = "task.error")]
-    TaskError { message: String },
+    VoiceAnswer {
+        #[serde(rename = "callId")]
+        call_id: String,
+        #[serde(rename = "sdpAnswer")]
+        sdp_answer: String,
+    },
+    #[serde(rename = "task.done")]
+    TaskDone {
+        #[serde(rename = "taskId")]
+        task_id: String,
+        status: TaskDoneStatus,
+        #[serde(default)]
+        summary: Option<String>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    #[serde(rename = "error")]
+    Error { code: String, message: String },
 }
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -223,12 +267,30 @@ fn next_backoff(current: Duration) -> Duration {
     current.saturating_mul(2).min(MAX_BACKOFF)
 }
 
+fn default_worker_id() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "ashe-worker".to_string())
+}
+
+fn next_task_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("task-{nanos}")
+}
+
 fn command_to_frame(command: &AgentCommand) -> Option<ClientFrame> {
     match command {
-        AgentCommand::Cancel => Some(ClientFrame::TaskCancel {
-            reason: Some("escape".to_string()),
+        AgentCommand::Cancel => Some(ClientFrame::TaskCancel { task_id: None }),
+        AgentCommand::RunTask { text } => Some(ClientFrame::TaskRun {
+            task_id: next_task_id(),
+            goal: text.clone(),
         }),
-        AgentCommand::RunTask { text } => Some(ClientFrame::TaskRun { text: text.clone() }),
         AgentCommand::ToggleVoice | AgentCommand::Shutdown => None,
     }
 }
@@ -403,7 +465,8 @@ async fn run_session(
     } else {
         Vec::new()
     };
-    if send_frame(&mut writer, &ClientFrame::WorkerHello { tools })
+    let worker_id = default_worker_id();
+    if send_frame(&mut writer, &ClientFrame::WorkerHello { worker_id, tools })
         .await
         .is_err()
     {
@@ -516,11 +579,24 @@ where
                 };
                 match message {
                     Message::Text(text) => {
-                        let Ok(frame) = serde_json::from_str::<ServerFrame>(&text) else {
-                            logger::info("Agent client ignored malformed server frame");
-                            continue;
+                        let frame = match serde_json::from_str::<ServerFrame>(&text) {
+                            Ok(frame) => frame,
+                            Err(_) => {
+                                logger::info("Agent client ignored malformed server frame");
+                                continue;
+                            }
                         };
-                        handle_server_frame(frame, tool_tx, event_tx, &mut voice_state).await;
+                        if !handle_server_frame(
+                            frame,
+                            writer,
+                            tool_tx,
+                            event_tx,
+                            &mut voice_state,
+                        )
+                        .await
+                        {
+                            break SessionExit::Disconnected { was_connected: true };
+                        }
                     }
                     Message::Close(_) => {
                         break SessionExit::Disconnected { was_connected: true };
@@ -547,7 +623,7 @@ where
     let session = match voice_factory.start().await {
         Ok(session) => session,
         Err(_) => {
-            logger::info("Agent voice session start failed");
+            logger::info("Agent client failed to start voice session");
             let _ = event_tx.send(AgentEvent::PillChanged(PillState::Error));
             return true;
         }
@@ -564,13 +640,31 @@ where
     true
 }
 
-async fn handle_server_frame(
+fn should_stop_voice_on_error(code: &str, voice_state: &VoiceState) -> bool {
+    match code {
+        "voice_bootstrap_failed" | "voice_sideband_error" => voice_state.is_running(),
+        "voice_not_configured" | "invalid_frame" => {
+            matches!(voice_state, VoiceState::Starting { .. })
+        }
+        _ => false,
+    }
+}
+
+async fn handle_server_frame<W>(
     frame: ServerFrame,
+    writer: &mut W,
     tool_tx: &tokio_mpsc::UnboundedSender<ToolRequest>,
     event_tx: &Sender<AgentEvent>,
     voice_state: &mut VoiceState,
-) {
+) -> bool
+where
+    W: SinkExt<Message> + Unpin,
+    W::Error: std::error::Error + Send + Sync + 'static,
+{
     match frame {
+        ServerFrame::WorkerAck { .. } => {
+            logger::info("Agent client worker acknowledged");
+        }
         ServerFrame::PillState { state, .. } => {
             let _ = event_tx.send(AgentEvent::PillChanged(state));
         }
@@ -586,7 +680,7 @@ async fn handle_server_frame(
                             *voice_state = VoiceState::Active { call_id, session };
                         }
                         Err(_) => {
-                            logger::info("Agent voice answer apply failed");
+                            logger::info("Agent client failed to apply voice answer");
                             session.stop().await;
                             let _ = event_tx.send(AgentEvent::PillChanged(PillState::Error));
                         }
@@ -598,10 +692,41 @@ async fn handle_server_frame(
                 }
             }
         }
-        ServerFrame::TaskError { .. } => {
-            logger::info("Agent task reported error");
-            let _ = voice_state.stop_and_take_call_id().await;
-            let _ = event_tx.send(AgentEvent::PillChanged(PillState::Error));
+        ServerFrame::TaskDone { status, .. } => match status {
+            TaskDoneStatus::Completed => logger::info("Agent client task completed"),
+            TaskDoneStatus::Aborted => logger::info("Agent client task aborted"),
+            TaskDoneStatus::Failed => {
+                logger::info("Agent client task failed");
+                let _ = event_tx.send(AgentEvent::PillChanged(PillState::Error));
+            }
+        },
+        ServerFrame::Error { code, .. } => {
+            logger::info("Agent client received server error");
+            if should_stop_voice_on_error(&code, voice_state) {
+                let call_id = voice_state.stop_and_take_call_id().await;
+                if let Some(call_id) = call_id
+                    && send_frame(
+                        writer,
+                        &ClientFrame::VoiceStop {
+                            call_id: Some(call_id),
+                        },
+                    )
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+                let _ = event_tx.send(AgentEvent::PillChanged(PillState::Error));
+            } else if matches!(
+                code.as_str(),
+                "voice_bootstrap_failed"
+                    | "voice_sideband_error"
+                    | "voice_not_configured"
+                    | "invalid_frame"
+                    | "invalid_json"
+            ) {
+                let _ = event_tx.send(AgentEvent::PillChanged(PillState::Error));
+            }
         }
         ServerFrame::ToolCall {
             call_id,
@@ -615,6 +740,7 @@ async fn handle_server_frame(
             });
         }
     }
+    true
 }
 
 async fn execute_tool_call(mcp: &mut Option<CuaMcpProcess>, request: ToolRequest) -> ClientFrame {
@@ -635,10 +761,19 @@ async fn execute_tool_call(mcp: &mut Option<CuaMcpProcess>, request: ToolRequest
             true,
         ),
     };
+    let error = if is_error {
+        content.iter().find_map(|part| match part {
+            ToolContent::Text { text } => Some(text.clone()),
+            ToolContent::Image { .. } => None,
+        })
+    } else {
+        None
+    };
     ClientFrame::ToolResult {
         call_id: request.call_id,
+        ok: !is_error,
         content,
-        is_error,
+        error,
     }
 }
 
@@ -657,8 +792,8 @@ where
 #[cfg(test)]
 mod unit {
     use super::{
-        AgentCommand, ClientFrame, MAX_BACKOFF, PillState, ServerFrame, command_to_frame,
-        next_backoff, websocket_url,
+        AgentCommand, ClientFrame, MAX_BACKOFF, PillState, ServerFrame, TaskDoneStatus,
+        command_to_frame, next_backoff, websocket_url,
     };
     use crate::cua_mcp::{ToolContent, ToolDescriptor};
     use serde_json::json;
@@ -687,6 +822,7 @@ mod unit {
     #[test]
     fn protocol_frames_round_trip_with_expected_type_tags() {
         let hello = ClientFrame::WorkerHello {
+            worker_id: "desktop-1".to_string(),
             tools: vec![ToolDescriptor {
                 name: "click".to_string(),
                 description: "Click element".to_string(),
@@ -695,9 +831,12 @@ mod unit {
         };
         let hello_json = serde_json::to_value(&hello).unwrap();
         assert_eq!(hello_json["type"], "worker.hello");
+        assert_eq!(hello_json["workerId"], "desktop-1");
+        assert!(hello_json.get("worker_id").is_none());
 
         let result = ClientFrame::ToolResult {
             call_id: "c1".to_string(),
+            ok: true,
             content: vec![
                 ToolContent::Text {
                     text: "ok".to_string(),
@@ -707,15 +846,32 @@ mod unit {
                     data: "AAAA".to_string(),
                 },
             ],
-            is_error: false,
+            error: None,
         };
         let result_json = serde_json::to_value(&result).unwrap();
         assert_eq!(result_json["type"], "tool.result");
+        assert_eq!(result_json["callId"], "c1");
+        assert_eq!(result_json["ok"], true);
+        assert!(result_json.get("call_id").is_none());
+        assert!(result_json.get("is_error").is_none());
+        assert!(result_json.get("error").is_none());
         assert_eq!(result_json["content"][1]["mimeType"], "image/png");
+
+        let ack: ServerFrame = serde_json::from_value(json!({
+            "type": "worker.ack",
+            "sessionId": "sess-1"
+        }))
+        .unwrap();
+        assert_eq!(
+            ack,
+            ServerFrame::WorkerAck {
+                session_id: "sess-1".to_string(),
+            }
+        );
 
         let call: ServerFrame = serde_json::from_value(json!({
             "type": "tool.call",
-            "call_id": "c1",
+            "callId": "c1",
             "name": "list_windows",
             "arguments": {}
         }))
@@ -724,14 +880,15 @@ mod unit {
 
         let pill: ServerFrame = serde_json::from_value(json!({
             "type": "pill.state",
-            "state": "acting"
+            "state": "acting",
+            "label": "clicking"
         }))
         .unwrap();
         assert_eq!(
             pill,
             ServerFrame::PillState {
                 state: PillState::Acting,
-                detail: None
+                label: Some("clicking".to_string()),
             }
         );
 
@@ -740,12 +897,21 @@ mod unit {
         };
         let voice_start_json = serde_json::to_value(&voice_start).unwrap();
         assert_eq!(voice_start_json["type"], "voice.start");
-        assert!(voice_start_json["sdp_offer"].is_string());
+        assert!(voice_start_json["sdpOffer"].is_string());
+        assert!(voice_start_json.get("sdp_offer").is_none());
+
+        let voice_stop = ClientFrame::VoiceStop {
+            call_id: Some("call-42".to_string()),
+        };
+        let voice_stop_json = serde_json::to_value(&voice_stop).unwrap();
+        assert_eq!(voice_stop_json["type"], "voice.stop");
+        assert_eq!(voice_stop_json["callId"], "call-42");
+        assert!(voice_stop_json.get("call_id").is_none());
 
         let voice_answer: ServerFrame = serde_json::from_value(json!({
             "type": "voice.answer",
-            "call_id": "call-42",
-            "sdp_answer": "v=0\r\n"
+            "callId": "call-42",
+            "sdpAnswer": "v=0\r\n"
         }))
         .unwrap();
         assert_eq!(
@@ -755,18 +921,56 @@ mod unit {
                 sdp_answer: "v=0\r\n".to_string(),
             }
         );
+
+        let task_done: ServerFrame = serde_json::from_value(json!({
+            "type": "task.done",
+            "taskId": "task-1",
+            "status": "completed",
+            "summary": "done"
+        }))
+        .unwrap();
+        assert_eq!(
+            task_done,
+            ServerFrame::TaskDone {
+                task_id: "task-1".to_string(),
+                status: TaskDoneStatus::Completed,
+                summary: Some("done".to_string()),
+                error: None,
+            }
+        );
+
+        let error: ServerFrame = serde_json::from_value(json!({
+            "type": "error",
+            "code": "invalid_frame",
+            "message": "bad schema"
+        }))
+        .unwrap();
+        assert_eq!(
+            error,
+            ServerFrame::Error {
+                code: "invalid_frame".to_string(),
+                message: "bad schema".to_string(),
+            }
+        );
     }
 
     #[test]
     fn cancel_command_maps_to_task_cancel_frame() {
         assert_eq!(
             command_to_frame(&AgentCommand::Cancel),
-            Some(ClientFrame::TaskCancel {
-                reason: Some("escape".to_string())
-            })
+            Some(ClientFrame::TaskCancel { task_id: None })
         );
         assert_eq!(command_to_frame(&AgentCommand::ToggleVoice), None);
         assert_eq!(command_to_frame(&AgentCommand::Shutdown), None);
+        let Some(ClientFrame::TaskRun { task_id, goal }) =
+            command_to_frame(&AgentCommand::RunTask {
+                text: "open notepad".to_string(),
+            })
+        else {
+            panic!("expected task.run");
+        };
+        assert!(!task_id.is_empty());
+        assert_eq!(goal, "open notepad");
     }
 
     #[test]
@@ -787,8 +991,8 @@ mod unit {
 #[cfg(test)]
 mod component {
     use super::{
-        AgentCommand, BoxFuture, ClientFrame, SessionExit, ToolRequest, VoiceFactory,
-        VoiceSessionControl, run_session_loop,
+        AgentCommand, AgentEvent, BoxFuture, ClientFrame, PillState, SessionExit, ToolRequest,
+        VoiceFactory, VoiceSessionControl, run_session_loop,
     };
     use crate::cua_mcp::ToolContent;
     use anyhow::Result;
@@ -928,10 +1132,11 @@ mod component {
                 release_clone.notified().await;
                 let _ = result_tx.send(ClientFrame::ToolResult {
                     call_id: req.call_id,
+                    ok: true,
                     content: vec![ToolContent::Text {
                         text: "done".to_string(),
                     }],
-                    is_error: false,
+                    error: None,
                 });
             });
 
@@ -952,7 +1157,7 @@ mod component {
 
             let call_json = serde_json::to_string(&json!({
                 "type": "tool.call",
-                "call_id": "call-1",
+                "callId": "call-1",
                 "name": "slow_tool",
                 "arguments": {}
             }))
@@ -983,7 +1188,8 @@ mod component {
             };
             let second_val: serde_json::Value = serde_json::from_str(&second_text).unwrap();
             assert_eq!(second_val["type"], "tool.result");
-            assert_eq!(second_val["call_id"], "call-1");
+            assert_eq!(second_val["callId"], "call-1");
+            assert_eq!(second_val["ok"], true);
 
             command_tx.send(AgentCommand::Shutdown).unwrap();
             let exit = tokio::time::timeout(Duration::from_secs(2), loop_handle)
@@ -1038,12 +1244,12 @@ mod component {
             };
             let start_val: serde_json::Value = serde_json::from_str(&start_text).unwrap();
             assert_eq!(start_val["type"], "voice.start");
-            assert!(start_val["sdp_offer"].as_str().unwrap().contains("m=audio"));
+            assert!(start_val["sdpOffer"].as_str().unwrap().contains("m=audio"));
 
             let answer_json = serde_json::to_string(&json!({
                 "type": "voice.answer",
-                "call_id": "voice-1",
-                "sdp_answer": "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+                "callId": "voice-1",
+                "sdpAnswer": "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
             }))
             .unwrap();
             server_tx
@@ -1063,7 +1269,7 @@ mod component {
             };
             let stop_val: serde_json::Value = serde_json::from_str(&stop_text).unwrap();
             assert_eq!(stop_val["type"], "voice.stop");
-            assert_eq!(stop_val["call_id"], "voice-1");
+            assert_eq!(stop_val["callId"], "voice-1");
             assert_eq!(stats.stopped.load(Ordering::SeqCst), 1);
 
             // Start a second session and verify disconnect tears it down.
@@ -1083,7 +1289,7 @@ mod component {
     }
 
     #[test]
-    fn cancel_and_task_error_tear_down_active_voice_session() {
+    fn cancel_and_server_error_tear_down_active_voice_session() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1100,7 +1306,7 @@ mod component {
             let (command_tx, mut command_rx) = tokio_mpsc::unbounded_channel();
             let (tool_tx, _tool_rx) = tokio_mpsc::unbounded_channel::<ToolRequest>();
             let (_result_tx, mut result_rx) = tokio_mpsc::unbounded_channel::<ClientFrame>();
-            let (event_tx, _event_rx) = mpsc::channel();
+            let (event_tx, event_rx) = mpsc::channel();
 
             let loop_handle = tokio::spawn(async move {
                 run_session_loop(
@@ -1122,8 +1328,8 @@ mod component {
                 .unwrap();
             let answer_json = serde_json::to_string(&json!({
                 "type": "voice.answer",
-                "call_id": "voice-2",
-                "sdp_answer": "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+                "callId": "voice-2",
+                "sdpAnswer": "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
             }))
             .unwrap();
             server_tx
@@ -1141,7 +1347,7 @@ mod component {
             };
             let first_val: serde_json::Value = serde_json::from_str(&first_text).unwrap();
             assert_eq!(first_val["type"], "voice.stop");
-            assert_eq!(first_val["call_id"], "voice-2");
+            assert_eq!(first_val["callId"], "voice-2");
 
             let second = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
                 .await
@@ -1154,14 +1360,15 @@ mod component {
             assert_eq!(second_val["type"], "task.cancel");
             assert_eq!(stats.stopped.load(Ordering::SeqCst), 1);
 
-            // Verify task.error also tears down voice session.
+            // Verify starting voice session is torn down on voice_bootstrap_failed.
             command_tx.send(AgentCommand::ToggleVoice).unwrap();
             let _ = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
             let error_json = serde_json::to_string(&json!({
-                "type": "task.error",
+                "type": "error",
+                "code": "voice_bootstrap_failed",
                 "message": "voice bootstrap failed"
             }))
             .unwrap();
@@ -1170,6 +1377,66 @@ mod component {
                 .unwrap();
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert_eq!(stats.stopped.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                event_rx.try_recv().unwrap(),
+                AgentEvent::PillChanged(PillState::Error)
+            );
+
+            // Verify non-voice error leaves active voice session running, while
+            // voice_sideband_error tears it down and sends voice.stop.
+            command_tx.send(AgentCommand::ToggleVoice).unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let answer_json = serde_json::to_string(&json!({
+                "type": "voice.answer",
+                "callId": "voice-3",
+                "sdpAnswer": "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+            }))
+            .unwrap();
+            server_tx
+                .send(Ok(Message::Text(answer_json.into())))
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let task_err_json = serde_json::to_string(&json!({
+                "type": "error",
+                "code": "task_in_progress",
+                "message": "task already running"
+            }))
+            .unwrap();
+            server_tx
+                .send(Ok(Message::Text(task_err_json.into())))
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(stats.stopped.load(Ordering::SeqCst), 2);
+            assert!(event_rx.try_recv().is_err());
+
+            let sideband_err_json = serde_json::to_string(&json!({
+                "type": "error",
+                "code": "voice_sideband_error",
+                "message": "sideband disconnected"
+            }))
+            .unwrap();
+            server_tx
+                .send(Ok(Message::Text(sideband_err_json.into())))
+                .unwrap();
+            let stop_msg = tokio::time::timeout(Duration::from_secs(2), client_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let Message::Text(stop_text) = stop_msg else {
+                panic!("expected text frame for voice.stop");
+            };
+            let stop_val: serde_json::Value = serde_json::from_str(&stop_text).unwrap();
+            assert_eq!(stop_val["type"], "voice.stop");
+            assert_eq!(stop_val["callId"], "voice-3");
+            assert_eq!(stats.stopped.load(Ordering::SeqCst), 3);
+            assert_eq!(
+                event_rx.try_recv().unwrap(),
+                AgentEvent::PillChanged(PillState::Error)
+            );
 
             command_tx.send(AgentCommand::Shutdown).unwrap();
             let exit = tokio::time::timeout(Duration::from_secs(2), loop_handle)
