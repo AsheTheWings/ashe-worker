@@ -12,15 +12,15 @@ Git. `ashe-worker.exe --version` prints it.
 
 ## CI artifacts
 
-Each CI run on a pull request, on a push to `dev`, or by manual dispatch tests
-the source, builds the release executable with the commit as its revision,
+Each CI run on a non-draft pull request or by manual dispatch tests the
+source, builds the release executable with the commit as its revision,
 qualifies that executable with `scripts/qualify.ps1`, and keeps it for 30
 days as the run artifact `ashe-worker-<commit>`. The run summary records the
 executable's SHA-256.
 
 ## Updating an installed copy
 
-Take the executable from a successful run on `dev`:
+Take the executable from the successful pull request or dispatch run:
 
 ```powershell
 gh run download <run-id> --repo <owner>/ashe-worker --name ashe-worker-<commit>
